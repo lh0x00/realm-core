@@ -30,8 +30,11 @@ flag dependency — valid for legacy and minimal2 alike.
 
 ## Validation
 - [x] compiles + links
-- [ ] encrypted commit-performance comparison (in progress)
-- [ ] encrypted crash-trials integrity (kill mid-commit, reopen, verify contiguous prefix)
+- [~] encrypted commit-performance comparison — measurement BLOCKED by external machine load
+  (unrelated workspace processes at 99% CPU, loadavg 5-6); noise-dominated, must rerun on idle machine
+- [x] encrypted crash-trials integrity: 5/5 PASS across BOTH protocols (rapid-trial pattern,
+  writer 2.5s -> SIGKILL -> reopen): minimal2 x3 + legacy x2, all contiguous prefix,
+  count >= acked (conservative ACK direction), zero loss across ~25k encrypted commits
 - [ ] G-001 invariant review: page-0 chunk keeps barrier — the original design intent
       for in-place-rewritten pages is preserved exactly where it matters
 
