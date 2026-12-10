@@ -33,6 +33,18 @@ class WriteObserver {
 public:
     virtual bool no_concurrent_writer_seen() = 0;
 
+    // PATCH 0013 (G-002): coherence proof for the encrypted IV/page cache.
+    // Returns true only when it can be proven that no process has written to the
+    // file since this process last completed a write of its own - i.e. the cached
+    // IV blocks and decrypted pages are exactly what is on disk. Implementations
+    // must be conservative: any doubt must return false (the caller then performs
+    // the full invalidation, which is always correct). The default is maximally
+    // conservative so existing implementers are unaffected.
+    virtual bool iv_cache_proven_coherent()
+    {
+        return false;
+    }
+
 protected:
     ~WriteObserver() = default;
 };

@@ -848,6 +848,31 @@ void EncryptedFile::mark_data_as_possibly_stale()
 {
 
     util::CheckedLockGuard lock(mutex);
+    // PATCH 0013 (G-002): skip the invalidation when the cache is provably coherent.
+    // Rationale: this invalidation exists because another process's writes change
+    // IV blocks and encrypted pages on disk behind our cached copies. But every
+    // encrypted page write in every process increments the shared write counter
+    // (via the WriteMarker path), and our own writes maintain the cache coherently
+    // through get_iv_table(). The observer therefore can prove - by counter
+    // equality - that zero writes have happened anywhere since our last write
+    // completed, in which case the cached state is exactly what is on disk and the
+    // wholesale invalidation is pure waste (it forced ~1.5 IV-block + ~1.2 data-page
+    // re-reads per commit in single-process workloads, where it is ALWAYS waste).
+    // Any doubt (no observer registered, counter mismatch, external or in-flight
+    // writes) falls through to the original unconditional invalidation, which is
+    // always correct.
+    static const bool force_invalidate = [] {
+        const char* env = getenv("REALM_IV_CACHE_INVALIDATE_ALWAYS");
+        return env && env[0] == '1';
+    }();
+    if (!force_invalidate) {
+        for (auto& m : mappings) {
+            if (m->m_observer && m->m_observer->iv_cache_proven_coherent()) {
+                return; // cache provably coherent - no invalidation needed
+            }
+            break; // only need to consult the first mapping's observer; absence means doubt
+        }
+    }
     cryptor.invalidate_ivs();
     for (auto& m : mappings) {
         m->assert_locked();

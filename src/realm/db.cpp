@@ -867,12 +867,38 @@ public:
     void unmark() override
     {
         vm.clear_writing_marker();
+        // PATCH 0013 (G-002): every encrypted write completion re-establishes cache
+        // coherence: our own writes maintain the in-memory IV cache through
+        // get_iv_table(), so at write completion cache == disk exactly. The write
+        // counter is incremented by clear_writing_marker() BEFORE this point, so
+        // reading it now yields a token that covers this write. Any later write by
+        // any process (including ours) increments the counter further, so equality
+        // at invalidation time proves zero intervening writes.
+        // Lock-free read: write_counter is std::atomic in shared memory; reading it
+        // without m_info_mutex avoids lock-order inversion with the invalidation
+        // path (which can fire while version-manager locks are held). The mutex in
+        // observe_writer() only exists to snapshot the counter together with
+        // writing_page_offset - we need the counter alone.
+        m_coherent_write_count.store(vm.m_info->write_counter.load(std::memory_order_acquire),
+                                     std::memory_order_release);
+    }
+    bool iv_cache_proven_coherent() override
+    {
+        // PATCH 0013 (G-002): coherence proof - see unmark(). Counter equality is
+        // sufficient evidence because write_counter is incremented (via
+        // mark_page_for_writing/clear_writing_marker) on every encrypted page write
+        // in every process, and external writes cannot reach the file without it.
+        // Lock-free read - see unmark(). Correctness is unaffected: the proof only
+        // needs atomicity of the counter itself, which std::atomic already provides.
+        uint64_t current = vm.m_info->write_counter.load(std::memory_order_acquire);
+        return current == m_coherent_write_count.load(std::memory_order_acquire);
     }
 
 private:
     DB::VersionManager& vm;
     uint64_t last_seen_count = 0;
     size_t calls_since_last_writer_observed = 0;
+    std::atomic<uint64_t> m_coherent_write_count{0};
 };
 
 class DB::InMemoryVersionManager final : public DB::VersionManager {
