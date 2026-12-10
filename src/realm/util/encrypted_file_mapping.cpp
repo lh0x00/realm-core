@@ -1010,7 +1010,26 @@ void EncryptedFileMapping::do_flush(bool skip_validate) noexcept
 
         // Ordering point: all IV entries of this chunk must be stable on storage
         // before any ciphertext of this chunk may reach it.
-        encryption_write_ordering_barrier(m_file.fd);
+        //
+        // PATCH 0006 (C-006): the barrier is only required when the chunk contains
+        // page 0 (the file header). Shadow paging rewrites every other position
+        // into fresh space, so a crash before the commit selector flip leaves the
+        // in-flight version unreachable regardless of IV/ciphertext ordering, and
+        // the commit protocol's pre-selector-flip file barrier already orders all
+        // of round one's IV and ciphertext writes before the selector update that
+        // publishes them. The header page, however, is rewritten in place on every
+        // commit: if its ciphertext persisted while the new IV was lost, even the
+        // previous committed version would be unrecoverable. The page-0 chunk
+        // therefore keeps the internal ordering barrier unconditionally.
+        bool chunk_has_header_page = false;
+        for (size_t k = 0; k < pages_in_chunk; ++k) {
+            if (dirty_pages[chunk_begin + k] == 0) {
+                chunk_has_header_page = true;
+                break;
+            }
+        }
+        if (chunk_has_header_page)
+            encryption_write_ordering_barrier(m_file.fd);
 
         // Phase 2: write the staged ciphertext.
         for (size_t k = 0; k < pages_in_chunk; ++k) {
