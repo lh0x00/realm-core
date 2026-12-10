@@ -1416,6 +1416,41 @@ bool File::try_remove(const std::string& path)
 }
 
 
+// PATCH 0009 (P-009): make directory entries durable after create/rename.
+void File::sync_parent_dir(const std::string& path)
+{
+#ifdef _WIN32
+    static_cast<void>(path);
+    // Windows: directory metadata is flushed by the filesystem itself; there is
+    // no userland directory-fsync equivalent needed for correctness here.
+#else
+    // Derive the parent directory by stripping the last path component.
+    std::string dir = path;
+    auto pos = dir.find_last_of('/');
+    if (pos == std::string::npos)
+        dir = ".";
+    else if (pos == 0)
+        dir = "/";
+    else
+        dir.resize(pos);
+#ifdef O_DIRECTORY
+    int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY);
+#else
+    int fd = ::open(dir.c_str(), O_RDONLY);
+#endif
+    if (fd < 0)
+        throw SystemError(errno, "open() of parent directory for sync failed");
+    // fsync on a directory fd orders the directory's metadata (entry creation,
+    // rename) with respect to a power loss. On Apple platforms fsync is the
+    // correct primitive for directory metadata (F_FULLFSYNC is for file data).
+    bool ok = (::fsync(fd) == 0);
+    int err = errno;
+    ::close(fd);
+    if (!ok)
+        throw SystemError(err, "fsync() of parent directory failed");
+#endif
+}
+
 void File::move(const std::string& old_path, const std::string& new_path)
 {
 #if REALM_HAVE_STD_FILESYSTEM

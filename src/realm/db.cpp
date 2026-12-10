@@ -1698,6 +1698,12 @@ bool DB::compact(bool bump_version_number, std::optional<const char*> output_enc
         m_alloc.detach();
 
         util::File::move(tmp_path, m_db_path);
+        // PATCH 0009 (P-009): the rename only modifies a directory entry; without
+        // syncing the directory, a power loss can revert the rename even though the
+        // compacted file's contents were fully synced before it. Compaction is rare,
+        // so the cost of one additional directory fsync is negligible.
+        if (!get_disable_sync_to_disk() && dura != Durability::Unsafe)
+            util::File::sync_parent_dir(m_db_path);
 
         SlabAlloc::Config cfg;
         cfg.session_initiator = true;

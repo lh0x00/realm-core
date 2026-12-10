@@ -470,6 +470,15 @@ public:
     /// particular reason).
     static void move(const std::string& old_path, const std::string& new_path);
 
+    /// Synchronize the directory containing the specified path to stable storage,
+    /// making a preceding file creation or rename durable across a power loss.
+    /// This is a no-op on platforms where directory entries do not require
+    /// explicit synchronization (Windows). POSIX requires fsync() on the
+    /// directory itself; without it, even a fully synced file may be lost if
+    /// the power fails before the directory entry reaches the media.
+    /// PATCH 0009 (P-009).
+    static void sync_parent_dir(const std::string& path);
+
     /// Copy the file at the specified origin path to the specified target path.
     static bool copy(const std::string& origin_path, const std::string& target_path, bool overwrite_existing = true);
 
