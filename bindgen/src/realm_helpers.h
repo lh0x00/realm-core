@@ -95,6 +95,43 @@ struct Helpers {
         return {obj, did_create};
     };
 
+    // B-001: expose object-store async grouped-commit machinery to JS.
+    //
+    // async_begin_write queues a write block which executes on the realm's
+    // scheduler thread once the write mutex is acquired; up to 20 commits are
+    // batched per write-mutex hold before a single disk-sync round. The write
+    // block must itself end the transaction (via async_commit_write or
+    // cancel_transaction) - this mirrors the contract other SDKs consume.
+    //
+    // async_commit_write ends the in-memory commit and queues the completion
+    // callback. The completion fires on the scheduler thread strictly AFTER
+    // the batch's disk sync completes (strict durability: promise resolution
+    // must not precede durability). On success the exception_ptr is null,
+    // which the binding marshals to a JS null.
+    //
+    // Both callbacks therefore run on the JS thread for realms opened with
+    // the default scheduler, so they are bound as direct (non-off_thread)
+    // functions. Realms confined to a different thread must not use these
+    // entry points cross-thread.
+    static int64_t async_begin_write(const SharedRealm& realm, util::UniqueFunction<void()> write_block)
+    {
+        return int64_t(realm->async_begin_transaction(std::move(write_block)));
+    }
+    static int64_t async_commit_write(const SharedRealm& realm,
+                                      util::UniqueFunction<void(std::exception_ptr)> completion, bool allow_grouping)
+    {
+        // allow_grouping=true lets this commit join the current batch: its completion
+        // still fires strictly after the batch's disk sync (strict durability preserved
+        // per commit), while the batch amortizes ordering rounds across up to 20 commits.
+        // realm-core defaults allow_grouping=false (commit-level barrier after each),
+        // which reduces writeAsync batching to batches of size 1.
+        return int64_t(realm->async_commit_transaction(std::move(completion), allow_grouping));
+    }
+    static void async_cancel_write(const SharedRealm& realm, int64_t handle)
+    {
+        realm->async_cancel_transaction(Realm::AsyncHandle(handle));
+    }
+
     // Binding context is hard to wrap in part due to unique_ptr, and in part due to circular weak_ptr.
     // Also, some of the arguments passed are difficult to bind to, and unnecessary.
     // For now, making a helper, but may look in to auto-generating with core API changes.
