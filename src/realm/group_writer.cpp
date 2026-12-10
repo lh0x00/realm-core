@@ -411,6 +411,26 @@ void WriteWindowMgr::sync_all_mappings()
 {
     if (m_durability == Durability::Unsafe)
         return;
+    // PATCH 0010 (C-006 coalescing): for encrypted files, reduce the ordering point to
+    // flush-only. Correctness argument: window->sync() on an encrypted mapping is
+    // do_flush() + bare fsync(fd). Every window shares the same fd, so N windows cost
+    // N redundant fsyncs per ordering point. But no per-window fsync is needed at all:
+    // both callers of this function are inside the commit sequence, which always reaches
+    // the pre-selector file barrier (F_BARRIERFSYNC = fsync+barrier on Apple, fsync-class
+    // elsewhere) before the commit becomes visible/durable. That barrier covers all
+    // file data written by the flush phase — including ciphertext pages written through
+    // normal write() syscalls. A crash between here and the barrier loses the commit
+    // wholesale (selector never flips), which is correct atomicity semantics, so the
+    // intermediate fsyncs carried no meaning. The flush itself remains REQUIRED:
+    // encrypted dirty data lives in userspace crypto staging until flushed to the file.
+    // Plaintext windows are unaffected: their sync() is a per-range msync which carries
+    // distinct coverage in the legacy protocol and is retained.
+    if (m_alloc.get_file().get_encryption()) {
+        for (const auto& window : m_map_windows) {
+            window->flush();
+        }
+        return;
+    }
     for (const auto& window : m_map_windows) {
         window->sync();
     }
