@@ -77,6 +77,17 @@ public:
     ReadResult read(FileDesc fd, File::SizeType pos, char* dst, WriteObserver* observer = nullptr);
     void try_read_block(FileDesc fd, File::SizeType pos, char* dst) noexcept;
     void write(FileDesc fd, File::SizeType pos, const char* src, WriteMarker* marker = nullptr) noexcept;
+    // Two-phase write API restoring the documented IV-before-ciphertext ordering
+    // protocol in batch-amortized form (see encrypted_file_mapping.cpp design notes).
+    // encrypt_and_write_iv() encrypts the page into encrypted_out (which must have
+    // room for encryption_page_size bytes), writes the new IVTable entry to disk and
+    // marks the write in the marker. write_encrypted_data() then writes the staged
+    // ciphertext and clears the mark. Between the two phases for a batch of pages,
+    // the caller MUST issue a storage barrier covering the file descriptor.
+    void encrypt_and_write_iv(FileDesc fd, File::SizeType pos, const char* src, char* encrypted_out,
+                              WriteMarker* marker = nullptr) noexcept;
+    void write_encrypted_data(FileDesc fd, File::SizeType pos, const char* encrypted,
+                              WriteMarker* marker = nullptr) noexcept;
     bool refresh_iv(FileDesc fd, size_t page_ndx);
     void invalidate_ivs() noexcept;
 

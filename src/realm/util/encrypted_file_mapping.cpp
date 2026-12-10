@@ -50,6 +50,7 @@
 #else
 #include <sys/mman.h>
 #include <unistd.h>
+#include <fcntl.h>
 #endif
 
 namespace realm::util {
@@ -564,7 +565,8 @@ void AESCryptor::try_read_block(FileDesc fd, SizeType pos, char* dst) noexcept
     crypt(mode_Decrypt, pos, dst, m_rw_buffer.get(), reinterpret_cast<const char*>(&iv.iv1));
 }
 
-void AESCryptor::write(FileDesc fd, SizeType pos, const char* src, WriteMarker* marker) noexcept
+void AESCryptor::encrypt_and_write_iv(FileDesc fd, SizeType pos, const char* src, char* encrypted_out,
+                                      WriteMarker* marker) noexcept
 {
     IVTable& iv = get_iv_table(fd, pos);
 
@@ -575,8 +577,8 @@ void AESCryptor::write(FileDesc fd, SizeType pos, const char* src, WriteMarker* 
         if (iv.iv1 == 0)
             ++iv.iv1;
 
-        crypt(mode_Encrypt, pos, m_rw_buffer.get(), src, reinterpret_cast<const char*>(&iv.iv1));
-        hmac_sha224(Span(reinterpret_cast<uint8_t*>(m_rw_buffer.get()), encryption_page_size), iv.hmac1,
+        crypt(mode_Encrypt, pos, encrypted_out, src, reinterpret_cast<const char*>(&iv.iv1));
+        hmac_sha224(Span(reinterpret_cast<uint8_t*>(encrypted_out), encryption_page_size), iv.hmac1,
                     Span(m_key).sub_span<32>());
         // In the extremely unlikely case that both the old and new versions have
         // the same hash we won't know which IV to use, so bump the IV until
@@ -586,13 +588,30 @@ void AESCryptor::write(FileDesc fd, SizeType pos, const char* src, WriteMarker* 
     if (marker)
         marker->mark(pos);
     File::write_static(fd, iv_table_pos(pos), reinterpret_cast<const char*>(&iv), sizeof(iv));
-    // FIXME: doesn't this need a barrier? The IV table is very likely to
-    // make it to disk first due to being issued first and being earlier in
-    // the file, but not guaranteed
-    File::write_static(fd, data_pos_to_file_pos(pos), m_rw_buffer.get(), encryption_page_size);
+    // The IV table entry MUST reach stable storage before the ciphertext written
+    // by write_encrypted_data(). The caller is responsible for issuing a storage
+    // barrier after the IV writes of a batch and before the ciphertext writes
+    // (see EncryptedFileMapping::do_flush).
+    m_iv_buffer_cache[page_index(pos)] = iv;
+}
+
+void AESCryptor::write_encrypted_data(FileDesc fd, SizeType pos, const char* encrypted,
+                                      WriteMarker* marker) noexcept
+{
+    File::write_static(fd, data_pos_to_file_pos(pos), encrypted, encryption_page_size);
     if (marker)
         marker->unmark();
-    m_iv_buffer_cache[page_index(pos)] = iv;
+}
+
+void AESCryptor::write(FileDesc fd, SizeType pos, const char* src, WriteMarker* marker) noexcept
+{
+    // Single-page convenience composition of the two-phase protocol. Note that this
+    // composition does NOT include the required storage barrier between the IV write
+    // and the ciphertext write; callers writing multiple pages in a flush round must
+    // use the two-phase API directly with a batched barrier (as do_flush() does).
+    // This function is retained for API compatibility and test usage.
+    encrypt_and_write_iv(fd, pos, src, m_rw_buffer.get(), marker);
+    write_encrypted_data(fd, pos, m_rw_buffer.get(), marker);
 }
 
 void AESCryptor::crypt(EncryptionMode mode, SizeType pos, char* dst, const char* src, const char* stored_iv) noexcept
@@ -921,8 +940,50 @@ void EncryptedFileMapping::validate() noexcept
 #endif
 }
 
+namespace {
+// Storage barrier used to order encryption metadata writes before the ciphertext
+// writes that depend on them. Uses the cheapest primitive per platform which
+// guarantees write-ordering for previously issued writes on this file descriptor.
+void encryption_write_ordering_barrier(FileDesc fd)
+{
+#ifdef _WIN32
+    if (!FlushFileBuffers(fd))
+        throw std::system_error(GetLastError(), std::system_category(), "FlushFileBuffers() failed");
+#elif REALM_PLATFORM_APPLE
+    if (::fcntl(fd, F_BARRIERFSYNC) != 0) {
+        // Some filesystems (e.g. exFAT) do not support F_BARRIERFSYNC; fall back
+        // to a full sync, mirroring File::barrier().
+        if (::fsync(fd) != 0)
+            throw SystemError(errno, "fsync() failed in encryption write-ordering barrier");
+    }
+#else
+    if (::fsync(fd) != 0)
+        throw SystemError(errno, "fsync() failed in encryption write-ordering barrier");
+#endif
+}
+} // namespace
+
 void EncryptedFileMapping::do_flush(bool skip_validate) noexcept
 {
+    // Encryption write-ordering protocol: the IV table entry for a page must reach
+    // stable storage before the ciphertext that depends on it. The original design
+    // (see the design notes at the top of this file) specified an fsync between the
+    // IV write and the data write for every page; the implementation omitted it,
+    // so device-level write reordering could persist ciphertext while its IV update
+    // was lost, making affected pages unrecoverable after power loss. This is
+    // fatal for pages rewritten in place - most importantly the file header page
+    // carrying the commit selector, which is re-encrypted on every commit.
+    //
+    // The protocol is restored here in batch-amortized form: all IV entries of a
+    // chunk are written first, then a single storage barrier, then the ciphertext.
+    // This provides the same per-page ordering guarantee as the original per-page
+    // design at a small fraction of its cost. Ciphertext is staged in memory
+    // between the two phases; staging memory is bounded by chunking.
+    constexpr size_t chunk_pages = 1024; // staging memory cap: 1024 * 4KB = 4MB
+
+    // Collect the dirty pages of this flush round first. Validation of clean pages
+    // proceeds as before, inline.
+    std::vector<size_t> dirty_pages;
     for (size_t i = 0; i < m_page_state.size(); ++i) {
         if (is_not(m_page_state[i], Dirty)) {
             if (!skip_validate) {
@@ -930,8 +991,33 @@ void EncryptedFileMapping::do_flush(bool skip_validate) noexcept
             }
             continue;
         }
-        m_file.cryptor.write(m_file.fd, page_pos(i), page_addr(i), m_marker);
-        clear(m_page_state[i], Dirty);
+        dirty_pages.push_back(i);
+    }
+
+    for (size_t chunk_begin = 0; chunk_begin < dirty_pages.size(); chunk_begin += chunk_pages) {
+        const size_t chunk_end = std::min(chunk_begin + chunk_pages, dirty_pages.size());
+        const size_t pages_in_chunk = chunk_end - chunk_begin;
+
+        // Phase 1: encrypt each dirty page into the staging buffer and write its
+        // IV table entry to disk.
+        std::unique_ptr<char[]> staging(new char[pages_in_chunk * encryption_page_size]);
+        for (size_t k = 0; k < pages_in_chunk; ++k) {
+            const size_t i = dirty_pages[chunk_begin + k];
+            m_file.cryptor.encrypt_and_write_iv(m_file.fd, page_pos(i), page_addr(i),
+                                                staging.get() + k * encryption_page_size, m_marker);
+        }
+
+        // Ordering point: all IV entries of this chunk must be stable on storage
+        // before any ciphertext of this chunk may reach it.
+        encryption_write_ordering_barrier(m_file.fd);
+
+        // Phase 2: write the staged ciphertext.
+        for (size_t k = 0; k < pages_in_chunk; ++k) {
+            const size_t i = dirty_pages[chunk_begin + k];
+            m_file.cryptor.write_encrypted_data(m_file.fd, page_pos(i), staging.get() + k * encryption_page_size,
+                                                m_marker);
+            clear(m_page_state[i], Dirty);
+        }
     }
 
     // some of the tests call flush() on very small writes which results in
