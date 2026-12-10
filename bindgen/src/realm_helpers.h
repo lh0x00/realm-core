@@ -132,6 +132,54 @@ struct Helpers {
         realm->async_cancel_transaction(Realm::AsyncHandle(handle));
     }
 
+
+    // J-005 bulk extraction: iterate a Results object and extract rows in a single
+    // crossing. Column projection and order are caller-controlled via col_keys (the
+    // TS layer resolves property names to ColKeys and owns the ordering). Per-cell
+    // conversion uses the same Mixed marshaling as the per-property path - the win
+    // is crossing elimination, not conversion elimination. Callers must project
+    // scalar columns only (list/set/dictionary columns are not representable as a
+    // single Mixed cell and are the TS layer's responsibility to exclude).
+    static std::vector<std::vector<Mixed>> extract_rows(Results results, const std::vector<ColKey>& col_keys)
+    {
+        std::vector<std::vector<Mixed>> rows;
+        const size_t n = results.size();
+        rows.reserve(n);
+        if (results.get_type() == PropertyType::Object) {
+            // Fast path: iterate a TableView snapshot directly. Results::get<Obj>
+            // takes the results mutex per row (plus re-evaluation checks); hoisting
+            // the evaluation into one TableView acquisition removes per-row locking.
+            // Falls back to the per-row path for non-table-backed results.
+            TableView tv;
+            ConstTableRef table;
+            bool fast = false;
+            try {
+                tv = results.get_tableview();
+                table = results.get_table();
+                fast = bool(table) && tv.size() == n;
+            }
+            catch (...) {
+                fast = false;
+            }
+            for (size_t i = 0; i < n; i++) {
+                Obj obj = fast ? table->get_object(tv.get_key(i)) : results.get<Obj>(i);
+                std::vector<Mixed> row;
+                row.reserve(col_keys.size());
+                for (ColKey ck : col_keys) {
+                    row.push_back(obj.get_any(ck));
+                }
+                rows.push_back(std::move(row));
+            }
+        }
+        else {
+            // Primitive results: one value per row, projection is irrelevant.
+            for (size_t i = 0; i < n; i++) {
+                rows.push_back({results.get_any(i)});
+            }
+        }
+        return rows;
+    }
+
     // Binding context is hard to wrap in part due to unique_ptr, and in part due to circular weak_ptr.
     // Also, some of the arguments passed are difficult to bind to, and unnecessary.
     // For now, making a helper, but may look in to auto-generating with core API changes.

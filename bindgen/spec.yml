@@ -728,6 +728,7 @@ classes:
       async_begin_write: '(r: SharedRealm, write_block: util::UniqueFunction<()>) -> int64_t'
       async_commit_write: '(r: SharedRealm, completion: util::UniqueFunction<(err: Nullable<std::exception_ptr>)>, allow_grouping: bool) -> int64_t'
       async_cancel_write: '(r: SharedRealm, handle: int64_t) -> void'
+      extract_rows: '(results: Results, col_keys: std::vector<ColKey>) -> std::vector<std::vector<Mixed>>'
       make_network_transport: '(runRequest: (request: const Request&, callback: util::UniqueFunction<(response: Response&&)>&&) off_thread) -> SharedGenericNetworkTransport'
       delete_data_for_object: '(realm: SharedRealm, object_type: StringData)'
       base64_decode: '(input: StringData) -> BinaryData'
