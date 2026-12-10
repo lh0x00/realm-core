@@ -33,9 +33,22 @@ inline bool sync_protocol_minimal()
 {
     static const bool minimal = [] {
         const char* s = getenv("REALM_SYNC_PROTOCOL");
-        return s && strcmp(s, "minimal") == 0;
+        return s && (strcmp(s, "minimal") == 0 || strcmp(s, "minimal2") == 0);
     }();
     return minimal;
+}
+// minimal2 additionally eliminates the msync(MS_SYNC) operations at the commit
+// ordering points entirely, relying on the file-level barrier semantics:
+// F_BARRIERFSYNC is documented in xnu (bsd/sys/fcntl.h) as "fsync + issue barrier
+// to drive" - the fsync half covers the vnode's dirty pages, which on macOS include
+// mmap-dirtied pages by construction of the unified buffer cache.
+inline bool sync_protocol_no_msync()
+{
+    static const bool v = [] {
+        const char* s = getenv("REALM_SYNC_PROTOCOL");
+        return s && strcmp(s, "minimal2") == 0;
+    }();
+    return v;
 }
 } // namespace _impl
 } // namespace realm
@@ -347,7 +360,14 @@ void GroupWriter::sync_according_to_durability()
     switch (m_durability) {
         case Durability::Full:
         case Durability::Unsafe:
-            m_window_mgr.sync_all_mappings();
+            // PATCH 0005 stage 2 (minimal2): skip per-window msync entirely;
+            // commit ordering is carried by the F_BARRIERFSYNC file barrier
+            // whose fsync half covers UBC-unified mmap dirt (xnu fcntl.h).
+            // Encrypted still needs flush for userspace crypto staging.
+            if (_impl::sync_protocol_no_msync())
+                m_window_mgr.flush_all_mappings();
+            else
+                m_window_mgr.sync_all_mappings();
             break;
         case Durability::MemOnly:
             m_window_mgr.flush_all_mappings();
@@ -1449,7 +1469,9 @@ void GroupCommitter::commit(ref_type new_top_ref)
         // The only new dirt since then is this header write - re-syncing every
         // window is coverage-redundant. Syncing the header window alone (plus
         // the same file-level barrier) preserves the exact ordering chain.
-        if (_impl::sync_protocol_minimal())
+        if (_impl::sync_protocol_no_msync())
+            window->flush();
+        else if (_impl::sync_protocol_minimal())
             window->sync();
         else
             m_window_mgr.sync_all_mappings();
@@ -1466,7 +1488,10 @@ void GroupCommitter::commit(ref_type new_top_ref)
     // PATCH 0005 (C-002): MapWindow::sync() already flushes internally - the explicit
     // pre-flush duplicated it. (flush() alone retained for the disable_sync path)
     if (!disable_sync) {
-        window->sync();
+        if (_impl::sync_protocol_no_msync())
+            window->flush();
+        else
+            window->sync();
         m_alloc.get_file().barrier();
     }
     else {
