@@ -18,6 +18,25 @@
 
 #include <realm/object-store/shared_realm.hpp>
 
+// PATCH 0012-instrument (P-010 diagnosis): see transaction.cpp
+#include <sstream>
+namespace {
+inline bool trace_async_enabled_sr()
+{
+    static bool en = getenv("REALM_TRACE_ASYNC") != nullptr;
+    return en;
+}
+inline void trace_async_sr(const char* what, int detail = 0)
+{
+    if (trace_async_enabled_sr()) {
+        std::ostringstream ss;
+        ss << std::this_thread::get_id();
+        fprintf(stderr, "[atrace t=%s] %s %d\n", ss.str().c_str(), what, detail);
+    }
+}
+}
+
+
 #include <realm/object-store/impl/collection_notifier.hpp>
 #include <realm/object-store/impl/realm_coordinator.hpp>
 #include <realm/object-store/impl/transact_log_handler.hpp>
@@ -799,6 +818,7 @@ void Realm::run_async_completions()
 void Realm::check_pending_write_requests()
 {
     if (!m_async_write_q.empty()) {
+        trace_async_sr("check_pending: queue nonempty, is_async", int(m_transaction->is_async()));
         if (m_transaction->is_async()) {
             run_writes_on_proper_thread();
         }
@@ -826,6 +846,7 @@ void Realm::end_current_write(bool check_pending)
 
 void Realm::run_writes()
 {
+    trace_async_sr("run_writes enter");
     if (!m_transaction) {
         // Realm might have been closed
         return;
@@ -866,6 +887,7 @@ void Realm::run_writes()
             write_desc.writer();
         }
         catch (const std::exception&) {
+            trace_async_sr("run_writes catch");
             // PATCH 0008 (P-010): only cancel when the transaction is still in the
             // writing stage. A failure inside the commit itself (e.g. writeout sync
             // failure) passes through commit-failure recovery, which already ended
@@ -877,9 +899,11 @@ void Realm::run_writes()
             m_notify_only = false;
 
             if (m_async_exception_handler) {
+                trace_async_sr("run_writes exception-handler continue");
                 m_async_exception_handler(write_desc.handle, std::current_exception());
                 continue;
             }
+            trace_async_sr("run_writes exception THROW exit");
             end_current_write();
             throw;
         }
@@ -888,6 +912,7 @@ void Realm::run_writes()
         // and terminate with a call to async commit or async cancel
         if (m_notify_only) {
             m_notify_only = false;
+            trace_async_sr("run_writes notify-only return");
             return;
         }
 
@@ -914,6 +939,7 @@ void Realm::run_writes()
             break;
     }
 
+    trace_async_sr("run_writes normal exit, queue empty?", int(m_async_write_q.empty()));
     end_current_write();
 }
 
@@ -934,9 +960,17 @@ auto Realm::async_begin_transaction(util::UniqueFunction<void()>&& the_write_blo
     auto handle = m_async_commit_handle++;
     m_async_write_q.push_back({std::move(the_write_block), notify_only, handle});
 
+    bool gate_running = m_is_running_async_writes;
+    bool gate_async = m_transaction->is_async();
+    int gate_stage = int(m_transaction->get_transact_stage());
     if (!m_is_running_async_writes && !m_transaction->is_async() &&
         m_transaction->get_transact_stage() != DB::transact_Writing) {
+        trace_async_sr("async_begin: requesting write mutex", 0);
         m_coordinator->async_request_write_mutex(*this);
+    }
+    else {
+        trace_async_sr("async_begin: mutex request SKIPPED running/async/stage",
+                       int(gate_running) * 100 + int(gate_async) * 10 + gate_stage);
     }
     return handle;
 }
@@ -978,7 +1012,21 @@ auto Realm::async_commit_transaction(util::UniqueFunction<void(std::exception_pt
                 m_async_commit_q.erase(it);
             }
         }
-        else if (m_transaction) {
+        else if (m_transaction && !m_is_running_async_writes) {
+            // PATCH 0012 (P-010): never release the write mutex here when invoked
+            // from inside the run_writes loop. Doing so wedges the async state
+            // machine: the loop's holds_write_mutex() check at the top of the next
+            // iteration then silently returns, abandoning any writes enqueued in
+            // the meantime. Liveness-critical detail: promise continuations of a
+            // rejected write drain as microtasks the moment the write block's
+            // outermost JS frame exits - while the native run_writes frame is still
+            // active - so follow-up writeAsync calls land in m_async_write_q during
+            // this exact window, and their mutex request is skipped by the
+            // m_is_running_async_writes gate in async_begin_transaction on the
+            // (correct) assumption that the active loop will process them. Only the
+            // loop-end end_current_write() may release the mutex in this context;
+            // it runs unconditionally after the loop drains or exits. When NOT
+            // inside the loop the release must still happen here, as before.
             end_current_write(false);
         }
         throw;

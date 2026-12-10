@@ -18,6 +18,24 @@
 
 #include <realm/transaction.hpp>
 
+// PATCH 0012-instrument (P-010 diagnosis): see transaction.cpp
+#include <sstream>
+namespace {
+inline bool trace_async_enabled_db()
+{
+    static bool en = getenv("REALM_TRACE_ASYNC") != nullptr;
+    return en;
+}
+inline void trace_async_db(const char* what, int detail = 0)
+{
+    if (trace_async_enabled_db()) {
+        std::ostringstream ss;
+        ss << std::this_thread::get_id();
+        fprintf(stderr, "[atrace t=%s] %s %d\n", ss.str().c_str(), what, detail);
+    }
+}
+}
+
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -2078,13 +2096,16 @@ void DB::AsyncCommitHelper::main()
                 // and pending release.
                 REALM_ASSERT(!m_pending_mx_release);
                 lg.unlock();
+                trace_async_db("helper: invoking sync cb");
                 cb();
+                trace_async_db("helper: sync cb returned");
                 cb = nullptr; // Release things captured by the callback before reacquiring the lock
                 lg.lock();
                 m_pending_mx_release = true;
             }
             if (m_pending_mx_release) {
                 REALM_ASSERT(!InterprocessMutex::is_thread_confined || m_owns_write_mutex);
+                trace_async_db("helper: do_end_write (release write mutex)");
                 m_db->do_end_write();
                 m_pending_mx_release = false;
                 m_has_write_mutex = false;
@@ -2105,6 +2126,7 @@ void DB::AsyncCommitHelper::main()
             // deadlock if they ask us to perform the sync.
             if (!m_waiting_for_write_mutex && has_pending_write_requests()) {
                 lg.unlock();
+                trace_async_db("helper: do_begin_write (acquire write mutex)");
                 m_db->do_begin_write();
                 lg.lock();
 

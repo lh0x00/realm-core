@@ -27,6 +27,28 @@
 namespace {
 
 using namespace realm;
+
+// PATCH 0012-instrument (P-010 diagnosis): env-gated async state machine tracing.
+// REALM_TRACE_ASYNC=1 prints state transitions to stderr with thread id.
+#include <cstdio>
+#include <thread>
+#include <sstream>
+namespace {
+inline bool trace_async_enabled()
+{
+    static bool en = getenv("REALM_TRACE_ASYNC") != nullptr;
+    return en;
+}
+inline void trace_async(const char* what, int detail = 0)
+{
+    if (trace_async_enabled()) {
+        std::ostringstream ss;
+        ss << std::this_thread::get_id();
+        fprintf(stderr, "[atrace t=%s] %s %d\n", ss.str().c_str(), what, detail);
+    }
+}
+}
+
 using ColInfo = std::vector<std::pair<ColKey, Table*>>;
 
 ColInfo get_col_info(const Table* table)
@@ -768,6 +790,7 @@ void Transaction::complete_async_commit()
         }
     }
     catch (const std::exception& e) {
+        trace_async("complete_async_commit CATCH");
         m_commit_exception = std::current_exception();
         if (db->m_logger) {
             db->m_logger->log(util::LogCategory::transaction, util::Logger::Level::error,
@@ -781,6 +804,7 @@ void Transaction::complete_async_commit()
 void Transaction::async_complete_writes(util::UniqueFunction<void()> when_synchronized)
 {
     util::CheckedLockGuard lck(m_async_mutex);
+    trace_async("async_complete_writes enter stage", int(m_async_stage));
     if (m_async_stage == AsyncState::HasLock) {
         // Nothing to commit to disk - just release write lock
         m_async_stage = AsyncState::Idle;
@@ -791,7 +815,9 @@ void Transaction::async_complete_writes(util::UniqueFunction<void()> when_synchr
         m_commit_exception = std::exception_ptr();
         // get a callback on the helper thread, in which to sync to disk
         db->async_sync_to_disk([this, cb = std::move(when_synchronized)]() noexcept {
+            trace_async("sync cb start");
             complete_async_commit();
+            trace_async("sync cb after complete_async_commit");
             util::CheckedLockGuard lck(m_async_mutex);
             m_async_stage = AsyncState::Idle;
             if (m_waiting_for_sync) {
