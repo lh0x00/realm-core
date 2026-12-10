@@ -17,6 +17,7 @@
  **************************************************************************/
 
 #include <realm/util/file_mapper.hpp>
+#include <realm/util/sync_instrument.hpp>
 
 #include <realm/exceptions.hpp>
 #include <realm/impl/simulated_failure.hpp>
@@ -237,6 +238,11 @@ void msync(FileDesc fd, void* addr, size_t size)
     return;
 #else
     static_cast<void>(fd);
+    util::sync_instrument::maybe_register_stats();
+    util::sync_instrument::msync_count.fetch_add(1, std::memory_order_relaxed);
+    util::sync_instrument::msync_bytes.fetch_add(size, std::memory_order_relaxed);
+    if (util::sync_instrument::should_fail_durable_op())
+        throw std::system_error(EIO, std::system_category(), "msync() failed (injected)");
     int retries_left = 1000;
     while (::msync(addr, size, MS_SYNC) != 0) {
         int err = errno; // Eliminate any risk of clobbering

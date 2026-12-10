@@ -17,6 +17,7 @@
  **************************************************************************/
 
 #include <realm/util/encrypted_file_mapping.hpp>
+#include <realm/util/sync_instrument.hpp>
 
 #include <realm/util/backtrace.hpp>
 #include <realm/util/file_mapper.hpp>
@@ -1044,6 +1045,8 @@ void EncryptedFileMapping::sync() noexcept
 #endif
 void EncryptedFileMapping::do_sync() noexcept
 {
+    util::sync_instrument::maybe_register_stats();
+    util::sync_instrument::encrypted_sync_count.fetch_add(1, std::memory_order_relaxed);
     do_flush();
 
 #ifdef _WIN32

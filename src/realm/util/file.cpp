@@ -17,6 +17,7 @@
  **************************************************************************/
 
 #include <realm/util/file.hpp>
+#include <realm/util/sync_instrument.hpp>
 
 #include <realm/unicode.hpp>
 #include <realm/util/errno.hpp>
@@ -1070,12 +1071,20 @@ void File::sync()
 
 #elif REALM_PLATFORM_APPLE
 
+    util::sync_instrument::maybe_register_stats();
+    util::sync_instrument::file_sync_count.fetch_add(1, std::memory_order_relaxed);
+    if (util::sync_instrument::should_fail_durable_op())
+        throw SystemError(EIO, "fcntl() with F_FULLSYNC failed (injected)");
     if (::fcntl(m_fd, F_FULLFSYNC) == 0)
         return;
     throw SystemError(errno, "fcntl() with F_FULLSYNC failed");
 
 #else // POSIX version
 
+    util::sync_instrument::maybe_register_stats();
+    util::sync_instrument::file_sync_count.fetch_add(1, std::memory_order_relaxed);
+    if (util::sync_instrument::should_fail_durable_op())
+        throw SystemError(EIO, "fsync() failed (injected)");
     if (::fsync(m_fd) == 0)
         return;
     throw SystemError(errno, "fsync() failed");
@@ -1086,10 +1095,13 @@ void File::sync()
 void File::barrier()
 {
 #if REALM_PLATFORM_APPLE
+    util::sync_instrument::maybe_register_stats();
+    util::sync_instrument::barrier_count.fetch_add(1, std::memory_order_relaxed);
     if (::fcntl(m_fd, F_BARRIERFSYNC) == 0)
         return;
-        // If fcntl fails, we fallback to full sync.
-        // This is known to occur on exFAT which does not support F_BARRIERSYNC.
+    util::sync_instrument::barrier_fallback_count.fetch_add(1, std::memory_order_relaxed);
+    // If fcntl fails, we fallback to full sync.
+    // This is known to occur on exFAT which does not support F_BARRIERSYNC.
 #endif
     sync();
 }

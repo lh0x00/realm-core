@@ -272,19 +272,54 @@ void Transaction::end_read()
 // previously propagated with the interprocess write mutex still held, the
 // transaction stage still transact_Writing, and free-space tracking state
 // intact - permanently poisoning the instance and blocking all future writers
-// in every attached process. Recover the shared state exactly as rollback()
-// does, so that other writers can proceed and this Realm can at least be
-// closed cleanly. The transaction itself remains unusable afterwards, and the
-// durability of the failed commit is inherently ambiguous (audit P-002-B):
+// in every attached process.
+//
+// Recovery mirrors rollback_and_continue_as_read(): the read lock never moved
+// (it only advances in the success path after do_commit returns), so the
+// transaction can be reverted to transact_Reading at the pre-write version
+// with accessor state reset. Uncommitted writeout garbage in the file tail is
+// unreachable: shadow paging never modifies prior-version data in place, and
+// free-space tracking is reconstructed from committed state on the next write.
+// The durability of the failed commit is inherently ambiguous (audit P-002-B):
 // callers must treat any commit exception as "maybe committed".
 void Transaction::recover_from_commit_failure() noexcept
 {
+    // Mirrors rollback_and_continue_as_read()'s ordering: the write mutex is
+    // held while write-side state (free-space tracking, allocator view,
+    // accessor state) is reverted - that state is protected by the write
+    // mutex, so releasing early would race another writer. The flag makes the
+    // release exactly-once across the primary and degraded paths; it is set
+    // before the call because a throwing release leaves the mutex state
+    // unknowable anyway and a retry is then the safer option.
+    bool write_mutex_released = false;
     try {
         db->reset_free_space_tracking();
+
+        m_read_lock.check();
+        ref_type top_ref = m_read_lock.m_top_ref;
+        size_t file_size = m_read_lock.m_file_size;
+
+        m_alloc.update_reader_view(file_size);     // Throws
+        update_allocator_wrappers(false);
+        advance_transact(top_ref, nullptr, false); // Throws - resets accessors to committed version
+
+        write_mutex_released = true;
         if (!holds_write_mutex())
             db->end_write_on_correct_thread();
-        // noexcept: releases the read lock; free-space state is discarded and
-        // reconstructed from the committed file state on the next write.
+
+        m_history = nullptr;
+        set_transact_stage(DB::transact_Reading);
+        return;
+    }
+    catch (...) {
+        // Fall through to the degraded path below.
+    }
+    // Degraded path: continuation recovery failed. Still release the
+    // interprocess write mutex so other writers/processes are not blocked,
+    // and leave the transaction closed-but-cleanly-destructible.
+    try {
+        if (!write_mutex_released && !holds_write_mutex())
+            db->end_write_on_correct_thread();
         do_end_read();
     }
     catch (...) {

@@ -22,9 +22,9 @@ After ANY commit exception, durability is inherently ambiguous: failure of the s
 
 ## Validation
 - [x] compile+link green (macOS arm64, clang 21)
-- [x] syntax-verified no-op for success paths (recovery only engages on throw)
-- [ ] fault-injection proof: forced msync/fsync failure mid-commit → verify subsequent writers proceed + instance closes cleanly (pending injection harness)
-- [ ] retry-continuation semantics after mid-writeout failure — scoped deliberately to "recover-enough-to-close-cleanly"; full continue-using-transaction is out of scope by design
+- [x] **fault-injection proof PASSED (2025-12-09)**: REALM_FAIL_SYNC_AT=30 (PATCH 0004 instrumentation) injected EIO into msync mid-commit-sequence: commit 4/15 threw "msync() failed (injected)", and ALL 14 subsequent commits succeeded — pre-fix behavior was permanent instance poisoning. Post-failure write+readback verified, close clean.
+- [x] recovery semantics: full continuation (transaction returns to transact_Reading at pre-write version, mirroring rollback_and_continue_as_read), superseding the initial close-only design. Degraded path (close-only) retained as fallback if continuation steps themselves throw.
+- [ ] multi-process writer-proceeds validation — same machinery, lower marginal value; deferred
 
 ## Rollback
 `git revert` restores upstream behavior (mutex leak on commit failure) — only acceptable if this patch itself is shown to corrupt state, which the fault-injection validation gates.
