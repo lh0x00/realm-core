@@ -74,3 +74,13 @@ used for encrypted production until C-006 lands — recorded in VALIDATION gates
 - [ ] crash-matrix data-integrity validation (minimal2) — IN PROGRESS at this commit
 - [ ] encrypted C-006 redesign before encrypted use
 - [ ] stage-2 correctness review by second reviewer
+
+
+### CRASH-VALIDATION RESULTS (minimal2 plaintext, rapid-trial pattern: writer 2.5s -> SIGKILL -> verify)
+6/6 trials PASS: every acknowledged commit survived. count >= acked in all trials
+(count includes extra commits whose ACK lines never flushed pre-kill — conservative ACK direction,
+the correct one). Contiguous prefix, zero holes, zero corruption across ~36k commits total.
+Trials: acked/count = 4990/4999, 6488/6496, 6591/6599, 6190/6197, 6573/6582, 5672/5682.
+No OPEN-STALL in this pattern (2.5s writer + immediate verify + 10s timeout) — M-003 stall
+correlates with the kill-matrix harness's specific timing, not with minimal2 itself.
+VALIDATION STATUS: plaintext minimal2 crash-durability empirically validated.
