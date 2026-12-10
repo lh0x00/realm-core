@@ -29,6 +29,8 @@ inline std::atomic<long> msync_bytes{0};
 inline std::atomic<long> encrypted_sync_count{0};
 inline std::atomic<long> encrypted_barrier_count{0};
 inline std::atomic<long> durable_ops{0}; // failure-injection clock
+inline std::atomic<long> enc_iv_reads{0};   // G-002: IV-block reads through cryptor
+inline std::atomic<long> enc_data_reads{0}; // G-002: data-page reads through cryptor
 
 inline long fail_at()
 {
@@ -46,10 +48,11 @@ inline void maybe_register_stats()
             atexit([] {
                 fprintf(stderr,
                         "[sync_instrument] file_sync=%ld barrier=%ld barrier_fallback=%ld msync=%ld(%ldKB) "
-                        "enc_sync=%ld enc_barrier=%ld durable_ops=%ld\n",
+                        "enc_sync=%ld enc_barrier=%ld durable_ops=%ld iv_reads=%ld data_reads=%ld\n",
                         file_sync_count.load(), barrier_count.load(), barrier_fallback_count.load(),
                         msync_count.load(), msync_bytes.load() / 1024, encrypted_sync_count.load(),
-                        encrypted_barrier_count.load(), durable_ops.load());
+                        encrypted_barrier_count.load(), durable_ops.load(), enc_iv_reads.load(),
+                        enc_data_reads.load());
             });
         }
         return true;

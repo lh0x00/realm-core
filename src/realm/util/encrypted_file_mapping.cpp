@@ -365,6 +365,7 @@ void AESCryptor::read_iv_block(FileDesc fd, SizeType data_pos)
         m_iv_buffer_cache.resize(m_iv_buffer.size());
     }
     SizeType iv_pos = iv_table_block_pos(data_pos);
+    sync_instrument::enc_iv_reads.fetch_add(1, std::memory_order_relaxed);
     check_read(fd, iv_pos, &m_iv_buffer[idx]);
     m_iv_blocks_read[block_index(data_pos)] = true;
 }
@@ -481,6 +482,7 @@ AESCryptor::ReadResult AESCryptor::attempt_read(FileDesc fd, SizeType pos, char*
         return ReadResult::Uninitialized;
     }
 
+    sync_instrument::enc_data_reads.fetch_add(1, std::memory_order_relaxed);
     size_t actual = check_read(fd, data_pos_to_file_pos(pos), m_rw_buffer.get());
     if (actual < encryption_page_size) {
         return ReadResult::Eof;
@@ -533,6 +535,7 @@ AESCryptor::ReadResult AESCryptor::attempt_read(FileDesc fd, SizeType pos, char*
 
 void AESCryptor::try_read_block(FileDesc fd, SizeType pos, char* dst) noexcept
 {
+    sync_instrument::enc_data_reads.fetch_add(1, std::memory_order_relaxed);
     size_t bytes_read = check_read(fd, data_pos_to_file_pos(pos), m_rw_buffer.get());
 
     if (bytes_read == 0) {
