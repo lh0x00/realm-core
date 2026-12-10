@@ -219,11 +219,29 @@ WriteWindowMgr::MapWindow::~MapWindow()
     // uncommitted garbage that durability owes nothing to. Dirty plaintext pages
     // survive unmapping in the page cache regardless; encrypted dirty state needs
     // only the flush (userspace crypto staging), which is retained.
-    if (_impl::sync_protocol_minimal())
-        m_map.flush();
-    else
-        m_map.sync();
-    m_map.unmap();
+    // PATCH 0008 (P-010): this destructor must never throw. Destructors are implicitly
+    // noexcept, so a sync failure here (ENOSPC/EIO, or the helper-thread teardown of an
+    // async commit batch) used to call std::terminate and kill the process. Absorbing
+    // the error is correct in every scenario: for a successful commit the data is already
+    // durable via the commit ordering points; for a failed commit the data is uncommitted
+    // garbage that owes no durability; the teardown sync is belt-and-suspenders coverage
+    // only. The error is therefore deliberately swallowed after a best-effort attempt.
+    try {
+        if (_impl::sync_protocol_minimal())
+            m_map.flush();
+        else
+            m_map.sync();
+    }
+    catch (...) {
+        // see comment above - teardown sync failure cannot be usefully handled here
+    }
+    try {
+        m_map.unmap();
+    }
+    catch (...) {
+        // unmap failure is equally unactionable at teardown; leaking the mapping is
+        // preferable to terminating the process.
+    }
 }
 
 void WriteWindowMgr::MapWindow::flush()

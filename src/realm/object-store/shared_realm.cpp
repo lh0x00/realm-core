@@ -866,7 +866,12 @@ void Realm::run_writes()
             write_desc.writer();
         }
         catch (const std::exception&) {
-            if (m_transaction) {
+            // PATCH 0008 (P-010): only cancel when the transaction is still in the
+            // writing stage. A failure inside the commit itself (e.g. writeout sync
+            // failure) passes through commit-failure recovery, which already ended
+            // the write transaction - calling cancel() then throws WrongTransactionState
+            // inside this catch handler, which escapes uncaught and terminates the process.
+            if (m_transaction && m_transaction->get_transact_stage() == DB::transact_Writing) {
                 transaction::cancel(*m_transaction, m_binding_context.get());
             }
             m_notify_only = false;
