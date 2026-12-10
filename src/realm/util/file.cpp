@@ -1085,6 +1085,23 @@ void File::sync()
     util::sync_instrument::file_sync_count.fetch_add(1, std::memory_order_relaxed);
     if (util::sync_instrument::should_fail_durable_op())
         throw SystemError(EIO, "fsync() failed (injected)");
+    // PATCH 0015 (C-005 evaluation): fdatasync-for-barrier evaluation on POSIX.
+    // REALM_SYNC_FDATASYNC=1 substitutes fdatasync for fsync in file content syncs.
+    // Correctness: fdatasync durably writes file data plus retrieval-critical metadata
+    // (including file size); it only omits non-critical inode metadata (mtime/ctime),
+    // which plays no role in crash consistency of content. Directory-entry durability
+    // is unaffected - it is covered by the separate directory syncs after creation/rename.
+    static const bool use_fdatasync = [] {
+        const char* env = getenv("REALM_SYNC_FDATASYNC");
+        return env && env[0] == '1';
+    }();
+#if defined(__linux__) || defined(__APPLE__)
+    if (use_fdatasync) {
+        if (::fdatasync(m_fd) == 0)
+            return;
+        throw SystemError(errno, "fdatasync() failed");
+    }
+#endif
     if (::fsync(m_fd) == 0)
         return;
     throw SystemError(errno, "fsync() failed");
