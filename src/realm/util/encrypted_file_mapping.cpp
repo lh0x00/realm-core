@@ -654,8 +654,20 @@ void AESCryptor::crypt(EncryptionMode mode, SizeType pos, char* dst, const char*
     }
 
 #else
-    if (!EVP_CipherInit_ex(m_ctx, EVP_aes_256_cbc(), NULL, m_key.data(), iv, mode))
-        handle_error();
+    if (mode != m_evp_init_mode) {
+        // Direction change (or first use): full initialization — cipher selection and the
+        // AES-256 key schedule expansion happen here, once per direction rather than per page.
+        if (!EVP_CipherInit_ex(m_ctx, EVP_aes_256_cbc(), NULL, m_key.data(), iv, mode))
+            handle_error();
+        m_evp_init_mode = mode;
+    }
+    else {
+        // Same direction as the previous page: reuse the existing cipher+key schedule and
+        // rotate only the IV — sufficient for per-page IV rotation in CBC and avoids
+        // re-expanding the key schedule on every page.
+        if (!EVP_CipherInit_ex(m_ctx, NULL, NULL, NULL, iv, mode))
+            handle_error();
+    }
 
     int len;
     // Use zero padding - we always write a whole page

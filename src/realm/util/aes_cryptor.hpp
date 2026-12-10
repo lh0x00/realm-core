@@ -132,6 +132,7 @@ private:
     BCRYPT_KEY_HANDLE m_aes_key_handle;
 #else
     EVP_CIPHER_CTX* m_ctx;
+    int m_evp_init_mode = -1; // direction the key schedule was last expanded for (-1 = uninitialized)
 #endif
 
     const std::array<uint8_t, 64> m_key;
