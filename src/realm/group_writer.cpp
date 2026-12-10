@@ -23,6 +23,24 @@
 
 #include <realm/group_writer.hpp>
 
+// realm-js fork PATCH 0005 (C-001/C-002): runtime-selectable sync protocol.
+// REALM_SYNC_PROTOCOL=minimal enables the coverage-deduplicated protocol;
+// anything else (or unset) keeps the upstream legacy protocol exactly.
+#include <cstdlib>
+namespace realm {
+namespace _impl {
+inline bool sync_protocol_minimal()
+{
+    static const bool minimal = [] {
+        const char* s = getenv("REALM_SYNC_PROTOCOL");
+        return s && strcmp(s, "minimal") == 0;
+    }();
+    return minimal;
+}
+} // namespace _impl
+} // namespace realm
+
+
 #include <realm/alloc_slab.hpp>
 #include <realm/transaction.hpp>
 #include <realm/disable_sync_to_disk.hpp>
@@ -149,7 +167,15 @@ bool WriteWindowMgr::MapWindow::extends_to_match(util::File& f, ref_type start_r
     if (aligned_ref != m_base_ref)
         return false;
     size_t window_size = get_window_size(f, start_ref, size);
-    m_map.sync();
+    // PATCH 0005 (C-002): in minimal mode, flush is sufficient before unmap+remap.
+    // Plaintext: dirty pages survive unmapping in the page cache - the sync is pure
+    // waste. Encrypted: the flush is REQUIRED (dirty data lives in userspace crypto
+    // staging) but its durability half is redundant - ordering is established by the
+    // commit-end ordering points, not by mid-writeout syncs.
+    if (_impl::sync_protocol_minimal())
+        m_map.flush();
+    else
+        m_map.sync();
     m_map.unmap();
     m_map.map(f, File::access_ReadWrite, window_size, m_base_ref);
     return true;
@@ -172,7 +198,18 @@ WriteWindowMgr::MapWindow::MapWindow(size_t alignment, util::File& f, ref_type s
 
 WriteWindowMgr::MapWindow::~MapWindow()
 {
-    m_map.sync();
+    // PATCH 0005 (C-002): in minimal mode the durability sync is dropped from the
+    // teardown path. Correctness argument: writeout windows die with their
+    // GroupWriter at the end of the commit sequence. For a successful commit, all
+    // committed data was already made durable by the commit ordering points - a
+    // further sync is coverage-redundant. For a failed commit the data is
+    // uncommitted garbage that durability owes nothing to. Dirty plaintext pages
+    // survive unmapping in the page cache regardless; encrypted dirty state needs
+    // only the flush (userspace crypto staging), which is retained.
+    if (_impl::sync_protocol_minimal())
+        m_map.flush();
+    else
+        m_map.sync();
     m_map.unmap();
 }
 
@@ -1407,7 +1444,15 @@ void GroupCommitter::commit(ref_type new_top_ref)
     window->encryption_write_barrier(&file_header, sizeof file_header);
     m_window_mgr.flush_all_mappings();
     if (!disable_sync) {
-        m_window_mgr.sync_all_mappings();
+        // PATCH 0005 (C-002): data pages were already synced in
+        // sync_according_to_durability() before entering the commit sequence.
+        // The only new dirt since then is this header write - re-syncing every
+        // window is coverage-redundant. Syncing the header window alone (plus
+        // the same file-level barrier) preserves the exact ordering chain.
+        if (_impl::sync_protocol_minimal())
+            window->sync();
+        else
+            m_window_mgr.sync_all_mappings();
         m_alloc.get_file().barrier();
     }
 
@@ -1418,10 +1463,14 @@ void GroupCommitter::commit(ref_type new_top_ref)
 
     // Write new selector to disk
     window->encryption_write_barrier(&file_header.m_flags, sizeof(file_header.m_flags));
-    window->flush();
+    // PATCH 0005 (C-002): MapWindow::sync() already flushes internally - the explicit
+    // pre-flush duplicated it. (flush() alone retained for the disable_sync path)
     if (!disable_sync) {
         window->sync();
         m_alloc.get_file().barrier();
+    }
+    else {
+        window->flush();
     }
 }
 
