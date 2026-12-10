@@ -216,7 +216,14 @@ DB::version_type Transaction::commit()
     // before committing, allow any accessors at group level or below to sync
     flush_accessors_for_commit();
 
-    DB::version_type new_version = db->do_commit(*this); // Throws
+    DB::version_type new_version;
+    try {
+        new_version = db->do_commit(*this); // Throws
+    }
+    catch (...) {
+        recover_from_commit_failure(); // realm-js fork PATCH 0003 (P-008)
+        throw;
+    }
 
     // We need to set m_read_lock in order for wait_for_change to work.
     // To set it, we grab a readlock on the latest available snapshot
@@ -260,6 +267,32 @@ void Transaction::end_read()
     do_end_read();
 }
 
+// (realm-js fork PATCH 0003 / backlog P-008)
+// Failure inside do_commit (writeout/msync/sync failure, e.g. ENOSPC/EIO)
+// previously propagated with the interprocess write mutex still held, the
+// transaction stage still transact_Writing, and free-space tracking state
+// intact - permanently poisoning the instance and blocking all future writers
+// in every attached process. Recover the shared state exactly as rollback()
+// does, so that other writers can proceed and this Realm can at least be
+// closed cleanly. The transaction itself remains unusable afterwards, and the
+// durability of the failed commit is inherently ambiguous (audit P-002-B):
+// callers must treat any commit exception as "maybe committed".
+void Transaction::recover_from_commit_failure() noexcept
+{
+    try {
+        db->reset_free_space_tracking();
+        if (!holds_write_mutex())
+            db->end_write_on_correct_thread();
+        // noexcept: releases the read lock; free-space state is discarded and
+        // reconstructed from the committed file state on the next write.
+        do_end_read();
+    }
+    catch (...) {
+        // Best-effort: never mask the original commit failure.
+    }
+    set_transact_stage(DB::transact_Ready);
+}
+
 VersionID Transaction::commit_and_continue_as_read(bool commit_to_disk)
 {
     check_attached();
@@ -268,7 +301,14 @@ VersionID Transaction::commit_and_continue_as_read(bool commit_to_disk)
 
     flush_accessors_for_commit();
 
-    DB::version_type version = db->do_commit(*this, commit_to_disk); // Throws
+    DB::version_type version;
+    try {
+        version = db->do_commit(*this, commit_to_disk); // Throws
+    }
+    catch (...) {
+        recover_from_commit_failure(); // realm-js fork PATCH 0003 (P-008)
+        throw;
+    }
 
     // advance read lock but dont update accessors:
     // As this is done under lock, along with the addition above of the newest commit,
@@ -349,7 +389,14 @@ VersionID Transaction::commit_and_continue_writing()
     // before committing, allow any accessors at group level or below to sync
     flush_accessors_for_commit();
 
-    DB::version_type version = db->do_commit(*this); // Throws
+    DB::version_type version;
+    try {
+        version = db->do_commit(*this); // Throws
+    }
+    catch (...) {
+        recover_from_commit_failure(); // realm-js fork PATCH 0003 (P-008)
+        throw;
+    }
 
     // We need to set m_read_lock in order for wait_for_change to work.
     // To set it, we grab a readlock on the latest available snapshot

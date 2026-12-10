@@ -190,6 +190,7 @@ private:
 
     void replicate(Transaction* dest, Replication& repl) const;
     void complete_async_commit();
+    void recover_from_commit_failure() noexcept; // realm-js fork PATCH 0003 (P-008)
     void acquire_write_lock() REQUIRES(!m_async_mutex);
 
     void cow_outliers(std::vector<size_t>& progress, size_t evac_limit, size_t work_limit);
