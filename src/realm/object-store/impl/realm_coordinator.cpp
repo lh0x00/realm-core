@@ -16,6 +16,8 @@
 //
 ////////////////////////////////////////////////////////////////////////////
 
+#include <stdexcept>
+
 #include <realm/object-store/impl/realm_coordinator.hpp>
 
 #include <realm/object-store/impl/collection_notifier.hpp>
@@ -483,6 +485,23 @@ bool RealmCoordinator::open_db()
             options.temp_dir = util::normalize_dir(m_config.fifo_files_fallback_path);
         }
         options.encryption_key = m_config.encryption_key.data();
+
+        // realm-js fork PATCH 0021: translate the per-Realm sync protocol
+        // configuration into the low-level DBOptions value. Invalid values are
+        // rejected here - at open time, with a clear error - rather than being
+        // silently ignored, because a mistyped durability-relevant setting must
+        // never fail open.
+        if (!m_config.sync_protocol.empty()) {
+            if (m_config.sync_protocol == "legacy")
+                options.sync_protocol = 0;
+            else if (m_config.sync_protocol == "minimal")
+                options.sync_protocol = 1;
+            else if (m_config.sync_protocol == "minimal2")
+                options.sync_protocol = 2;
+            else
+                throw std::invalid_argument("Invalid syncProtocol '" + m_config.sync_protocol +
+                                            "': expected 'legacy', 'minimal' or 'minimal2'");
+        }
         options.allow_file_format_upgrade = !m_config.disable_format_upgrade && !schema_mode_reset_file;
         options.clear_on_invalid_file = m_config.clear_on_invalid_file;
         if (history) {

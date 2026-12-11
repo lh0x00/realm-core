@@ -427,6 +427,9 @@ records:
       encryption_key:
         type: EncryptionKey
         default: {}
+      sync_protocol:
+        type: std::string
+        default: '""'
       fifo_files_fallback_path:
         type: std::string
         default: ""

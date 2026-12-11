@@ -106,6 +106,14 @@ struct DBOptions {
     /// will clear and reinitialize the file.
     bool clear_on_invalid_file = false;
 
+    /// realm-js fork PATCH 0021: per-instance commit sync protocol selection.
+    /// -1 = unspecified: fall back to the REALM_SYNC_PROTOCOL environment
+    /// variable (and then to the legacy protocol). 0 = legacy, 1 = minimal,
+    /// 2 = minimal2. The protocol only affects HOW a commit is synced to
+    /// storage, not the file format, so different processes may safely use
+    /// different protocols on the same file.
+    int sync_protocol = -1;
+
     /// sys_tmp_dir will be used if the temp_dir is empty when creating DBOptions.
     /// It must be writable and allowed to create pipe/fifo file on it.
     /// set_sys_tmp_dir is not a thread-safe call and it is only supposed to be called once

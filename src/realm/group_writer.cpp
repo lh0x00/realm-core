@@ -26,29 +26,25 @@
 // realm-js fork PATCH 0005 (C-001/C-002): runtime-selectable sync protocol.
 // REALM_SYNC_PROTOCOL=minimal enables the coverage-deduplicated protocol;
 // anything else (or unset) keeps the upstream legacy protocol exactly.
-#include <cstdlib>
 namespace realm {
 namespace _impl {
-inline bool sync_protocol_minimal()
+// PATCH 0021: the sync protocol is now resolved once per DB attachment in
+// DB::do_open (explicit per-Realm `syncProtocol` option > REALM_SYNC_PROTOCOL
+// environment variable > legacy) and read here from the allocator - these
+// predicates are pure functions of the resolved value. 0 = legacy, 1 = minimal,
+// 2 = minimal2.
+inline bool sync_protocol_minimal(int resolved_sync_protocol)
 {
-    static const bool minimal = [] {
-        const char* s = getenv("REALM_SYNC_PROTOCOL");
-        return s && (strcmp(s, "minimal") == 0 || strcmp(s, "minimal2") == 0);
-    }();
-    return minimal;
+    return resolved_sync_protocol >= 1;
 }
 // minimal2 additionally eliminates the msync(MS_SYNC) operations at the commit
 // ordering points entirely, relying on the file-level barrier semantics:
 // F_BARRIERFSYNC is documented in xnu (bsd/sys/fcntl.h) as "fsync + issue barrier
 // to drive" - the fsync half covers the vnode's dirty pages, which on macOS include
 // mmap-dirtied pages by construction of the unified buffer cache.
-inline bool sync_protocol_no_msync()
+inline bool sync_protocol_no_msync(int resolved_sync_protocol)
 {
-    static const bool v = [] {
-        const char* s = getenv("REALM_SYNC_PROTOCOL");
-        return s && strcmp(s, "minimal2") == 0;
-    }();
-    return v;
+    return resolved_sync_protocol == 2;
 }
 } // namespace _impl
 } // namespace realm
@@ -101,7 +97,7 @@ private:
 class WriteWindowMgr::MapWindow {
 public:
     MapWindow(size_t alignment, util::File& f, ref_type start_ref, size_t initial_size,
-              util::WriteMarker* write_marker = nullptr);
+              util::WriteMarker* write_marker = nullptr, int sync_protocol = 0);
     ~MapWindow();
 
     // translate a ref to a pointer
@@ -126,6 +122,9 @@ private:
     ref_type aligned_to_mmap_block(ref_type start_ref);
     size_t get_window_size(util::File& f, ref_type start_ref, size_t size);
     size_t m_alignment;
+    // PATCH 0021: resolved commit sync protocol of the owning attachment,
+    // threaded in from WriteWindowMgr (which reads it from SlabAlloc).
+    int m_sync_protocol = 0;
 };
 
 // True if a requested block fall within a memory mapping.
@@ -185,7 +184,7 @@ bool WriteWindowMgr::MapWindow::extends_to_match(util::File& f, ref_type start_r
     // waste. Encrypted: the flush is REQUIRED (dirty data lives in userspace crypto
     // staging) but its durability half is redundant - ordering is established by the
     // commit-end ordering points, not by mid-writeout syncs.
-    if (_impl::sync_protocol_minimal())
+    if (_impl::sync_protocol_minimal(m_sync_protocol))
         m_map.flush();
     else
         m_map.sync();
@@ -195,8 +194,9 @@ bool WriteWindowMgr::MapWindow::extends_to_match(util::File& f, ref_type start_r
 }
 
 WriteWindowMgr::MapWindow::MapWindow(size_t alignment, util::File& f, ref_type start_ref, size_t size,
-                                     util::WriteMarker* write_marker)
+                                     util::WriteMarker* write_marker, int sync_protocol)
     : m_alignment(alignment)
+    , m_sync_protocol(sync_protocol)
 {
     m_base_ref = aligned_to_mmap_block(start_ref);
     size_t window_size = get_window_size(f, start_ref, size);
@@ -227,7 +227,7 @@ WriteWindowMgr::MapWindow::~MapWindow()
     // garbage that owes no durability; the teardown sync is belt-and-suspenders coverage
     // only. The error is therefore deliberately swallowed after a best-effort attempt.
     try {
-        if (_impl::sync_protocol_minimal())
+        if (_impl::sync_protocol_minimal(m_sync_protocol))
             m_map.flush();
         else
             m_map.sync();
@@ -382,7 +382,7 @@ void GroupWriter::sync_according_to_durability()
             // commit ordering is carried by the F_BARRIERFSYNC file barrier
             // whose fsync half covers UBC-unified mmap dirt (xnu fcntl.h).
             // Encrypted still needs flush for userspace crypto staging.
-            if (_impl::sync_protocol_no_msync())
+            if (_impl::sync_protocol_no_msync(m_alloc.sync_protocol()))
                 m_window_mgr.flush_all_mappings();
             else
                 m_window_mgr.sync_all_mappings();
@@ -456,7 +456,8 @@ WriteWindowMgr::MapWindow* WriteWindowMgr::get_window(ref_type start_ref, size_t
         m_map_windows.pop_back();
     }
     auto new_window =
-        std::make_unique<MapWindow>(m_window_alignment, m_alloc.get_file(), start_ref, size, m_write_marker);
+        std::make_unique<MapWindow>(m_window_alignment, m_alloc.get_file(), start_ref, size, m_write_marker,
+                                m_alloc.sync_protocol());
     m_map_windows.insert(m_map_windows.begin(), std::move(new_window));
     return m_map_windows[0].get();
 }
@@ -1507,9 +1508,9 @@ void GroupCommitter::commit(ref_type new_top_ref)
         // The only new dirt since then is this header write - re-syncing every
         // window is coverage-redundant. Syncing the header window alone (plus
         // the same file-level barrier) preserves the exact ordering chain.
-        if (_impl::sync_protocol_no_msync())
+        if (_impl::sync_protocol_no_msync(m_alloc.sync_protocol()))
             window->flush();
-        else if (_impl::sync_protocol_minimal())
+        else if (_impl::sync_protocol_minimal(m_alloc.sync_protocol()))
             window->sync();
         else
             m_window_mgr.sync_all_mappings();
@@ -1526,7 +1527,7 @@ void GroupCommitter::commit(ref_type new_top_ref)
     // PATCH 0005 (C-002): MapWindow::sync() already flushes internally - the explicit
     // pre-flush duplicated it. (flush() alone retained for the disable_sync path)
     if (!disable_sync) {
-        if (_impl::sync_protocol_no_msync())
+        if (_impl::sync_protocol_no_msync(m_alloc.sync_protocol()))
             window->flush();
         else
             window->sync();

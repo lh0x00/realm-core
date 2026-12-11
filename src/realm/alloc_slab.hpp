@@ -116,7 +116,20 @@ public:
         bool clear_file = false;
         bool clear_file_on_error = false;
         bool disable_sync = false;
+        // realm-js fork PATCH 0021: resolved commit sync protocol for this
+        // attachment: 0 = legacy (default), 1 = minimal, 2 = minimal2.
+        // Resolution (explicit option > REALM_SYNC_PROTOCOL env > legacy)
+        // happens in DB::do_open; this member is the final value.
+        int sync_protocol = 0;
     };
+
+    /// realm-js fork PATCH 0021: the resolved commit sync protocol of this
+    /// attachment (0 = legacy, 1 = minimal, 2 = minimal2), as configured at
+    /// attach time. Read by GroupWriter at commit ordering points.
+    int sync_protocol() const noexcept
+    {
+        return m_cfg.sync_protocol;
+    }
 
     struct Retry {};
 

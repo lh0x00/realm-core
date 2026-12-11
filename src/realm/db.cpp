@@ -39,6 +39,8 @@ inline void trace_async_db(const char* what, int detail = 0)
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
 #include <iostream>
 #include <mutex>
@@ -1200,6 +1202,27 @@ void DB::open(const std::string& path, const DBOptions& options)
             cfg.clear_file = (options.durability == Durability::MemOnly && begin_new_session);
 
             cfg.encryption_key = options.encryption_key;
+
+            // realm-js fork PATCH 0021: resolve the commit sync protocol for
+            // this attachment. Precedence: explicit DBOptions value (set from
+            // the per-Realm `syncProtocol` configuration) > REALM_SYNC_PROTOCOL
+            // environment variable > legacy protocol. The resolution is done
+            // once here rather than per commit, and GroupWriter reads only the
+            // resolved value from the allocator.
+            {
+                int sp = options.sync_protocol;
+                if (sp < 0) {
+                    const char* s = getenv("REALM_SYNC_PROTOCOL");
+                    if (s && strcmp(s, "minimal") == 0)
+                        sp = 1;
+                    else if (s && strcmp(s, "minimal2") == 0)
+                        sp = 2;
+                    else
+                        sp = 0;
+                }
+                cfg.sync_protocol = sp;
+            }
+
             m_marker_observer = std::make_unique<EncryptionMarkerObserver>(*version_manager);
             try {
                 top_ref = alloc.attach_file(path, cfg, m_marker_observer.get()); // Throws

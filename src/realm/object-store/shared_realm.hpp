@@ -98,6 +98,15 @@ struct RealmConfig {
     // User-supplied encryption key. Must be either empty or 64 bytes.
     std::vector<char> encryption_key;
 
+    // realm-js fork PATCH 0021: per-Realm commit sync protocol selection.
+    // "" (empty, default) = unspecified: the REALM_SYNC_PROTOCOL environment
+    // variable and then the legacy protocol apply, exactly as before.
+    // Valid explicit values: "legacy", "minimal", "minimal2" - anything else
+    // is rejected with an error when the Realm is opened. The protocol only
+    // affects HOW commits are synced, not the file format, so it is safe for
+    // different processes to use different protocols on the same file.
+    std::string sync_protocol;
+
     // Core and Object Store will in some cases need to create named pipes alongside the Realm file.
     // But on some filesystems this can be a problem (e.g. external storage on Android that uses FAT32).
     // In order to work around this, a separate path can be specified for these files.
